@@ -1,6 +1,10 @@
 """Server C MCP server.
 
-Exposes server management tools over SSE behind a bearer token.
+Exposes server management tools over SSE behind an API key.
+The key may be supplied as:
+  - Authorization: Bearer <key>
+  - x-api-key: <key>
+  - query parameter token, api_key, or apiKey
 Run with: python server.py
 """
 
@@ -11,6 +15,7 @@ import os
 import shutil
 import time
 from datetime import datetime, timezone
+from urllib.parse import parse_qs
 
 import psutil
 import uvicorn
@@ -38,6 +43,8 @@ BLOCKED_PATTERNS = [
     "reboot",
     "> /dev/sda",
 ]
+
+QUERY_KEY_NAMES = ("token", "api_key", "apiKey")
 
 mcp = FastMCP("server-c", host=HOST, port=PORT)
 
@@ -158,8 +165,34 @@ def system_metrics() -> str:
     )
 
 
-class BearerAuthMiddleware:
-    """Pure ASGI middleware requiring 'Authorization: Bearer <AUTH_TOKEN>'."""
+def _extract_key(scope) -> str:
+    """Return the API key supplied in the request, or empty string."""
+    headers = {k.lower(): v for k, v in (scope.get("headers") or [])}
+
+    auth = headers.get(b"authorization", b"").decode(errors="replace").strip()
+    if auth.lower().startswith("bearer "):
+        key = auth[7:].strip()
+        if key:
+            return key
+
+    api_key_header = headers.get(b"x-api-key", b"").decode(errors="replace").strip()
+    if api_key_header:
+        return api_key_header
+
+    query = parse_qs(scope.get("query_string", b"").decode(errors="replace"))
+    for name in QUERY_KEY_NAMES:
+        values = query.get(name)
+        if values and values[0].strip():
+            return values[0].strip()
+
+    return ""
+
+
+class ApiKeyAuthMiddleware:
+    """Pure ASGI middleware requiring a valid API key via Bearer header,
+    x-api-key header, or token/api_key/apiKey query parameter.
+    An unauthenticated GET /health returns a small JSON status for discovery.
+    """
 
     def __init__(self, app, token: str):
         self.app = app
@@ -169,14 +202,28 @@ class BearerAuthMiddleware:
         if scope["type"] not in ("http", "websocket"):
             await self.app(scope, receive, send)
             return
-        headers = dict(scope.get("headers") or [])
-        auth = headers.get(b"authorization", b"").decode(errors="replace")
-        supplied = auth[7:].encode() if auth.lower().startswith("bearer ") else b""
+
+        if scope["type"] == "http" and scope.get("path", "").rstrip("/") == "/health":
+            body = b'{"status":"ok","server":"server-c","auth":"api_key"}'
+            await send(
+                {
+                    "type": "http.response.start",
+                    "status": 200,
+                    "headers": [
+                        (b"content-type", b"application/json"),
+                        (b"content-length", str(len(body)).encode()),
+                    ],
+                }
+            )
+            await send({"type": "http.response.body", "body": body})
+            return
+
+        supplied = _extract_key(scope).encode()
         if not supplied or not hmac.compare_digest(supplied, self.token):
             if scope["type"] == "websocket":
                 await send({"type": "websocket.close", "code": 1008})
                 return
-            body = b'{"error":"unauthorized"}'
+            body = b'{"error":"unauthorized","message":"Provide the API key via Authorization Bearer, x-api-key header, or token/api_key/apiKey query parameter"}'
             await send(
                 {
                     "type": "http.response.start",
@@ -184,7 +231,7 @@ class BearerAuthMiddleware:
                     "headers": [
                         (b"content-type", b"application/json"),
                         (b"content-length", str(len(body)).encode()),
-                        (b"www-authenticate", b"Bearer"),
+                        (b"www-authenticate", b'Bearer realm="server-c"'),
                     ],
                 }
             )
@@ -195,8 +242,8 @@ class BearerAuthMiddleware:
 
 def build_app():
     if not AUTH_TOKEN:
-        raise SystemExit("AUTH_TOKEN is not set. Copy .env.example to .env and set a long random token.")
-    return BearerAuthMiddleware(mcp.sse_app(), AUTH_TOKEN)
+        raise SystemExit("AUTH_TOKEN is not set. Copy .env.example to .env and set a long random key.")
+    return ApiKeyAuthMiddleware(mcp.sse_app(), AUTH_TOKEN)
 
 
 if __name__ == "__main__":
