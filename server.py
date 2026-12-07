@@ -1,6 +1,6 @@
 """Server C MCP server.
 
-Exposes server management tools over SSE (and streamable HTTP) behind a bearer token.
+Exposes server management tools over SSE behind a bearer token.
 Run with: python server.py
 """
 
@@ -39,7 +39,7 @@ BLOCKED_PATTERNS = [
     "> /dev/sda",
 ]
 
-mcp = FastMCP("server-c")
+mcp = FastMCP("server-c", host=HOST, port=PORT)
 
 
 def _truncate(text: str) -> str:
@@ -56,11 +56,12 @@ async def run_command(command: str) -> str:
         if pattern in lowered:
             return json.dumps({"error": f"Blocked pattern: {pattern!r}"})
 
-    proc = await asyncio.create_subprocess_shell(
+    proc = await asyncio.create_subprocess_exec(
+        "/bin/bash",
+        "-lc",
         command,
         stdout=asyncio.subprocess.PIPE,
         stderr=asyncio.subprocess.PIPE,
-        executable="/bin/bash",
     )
     try:
         stdout, stderr = await asyncio.wait_for(proc.communicate(), timeout=COMMAND_TIMEOUT)
@@ -95,13 +96,13 @@ def read_file(path: str) -> str:
 def write_file(path: str, content: str) -> str:
     """Create or overwrite a text file on Server C. Parent directories are created."""
     path = os.path.expanduser(path)
-    if len(content.encode("utf-8")) > MAX_FILE_BYTES:
+    size = len(content.encode("utf-8"))
+    if size > MAX_FILE_BYTES:
         return json.dumps({"error": f"Content exceeds limit of {MAX_FILE_BYTES} bytes"})
-    parent = os.path.dirname(os.path.abspath(path))
-    os.makedirs(parent, exist_ok=True)
+    os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
     with open(path, "w", encoding="utf-8") as f:
         f.write(content)
-    return json.dumps({"ok": True, "path": os.path.abspath(path), "bytes": len(content.encode("utf-8"))})
+    return json.dumps({"ok": True, "path": os.path.abspath(path), "bytes": size})
 
 
 @mcp.tool()
@@ -131,8 +132,7 @@ def system_metrics() -> str:
     cpu_percent = psutil.cpu_percent(interval=1)
     mem = psutil.virtual_memory()
     disk = psutil.disk_usage("/")
-    boot_ts = psutil.boot_time()
-    uptime_seconds = int(time.time() - boot_ts)
+    uptime_seconds = int(time.time() - psutil.boot_time())
     try:
         load_1, load_5, load_15 = os.getloadavg()
     except OSError:
@@ -159,7 +159,7 @@ def system_metrics() -> str:
 
 
 class BearerAuthMiddleware:
-    """Pure ASGI middleware that requires 'Authorization: Bearer <AUTH_TOKEN>'."""
+    """Pure ASGI middleware requiring 'Authorization: Bearer <AUTH_TOKEN>'."""
 
     def __init__(self, app, token: str):
         self.app = app
@@ -196,20 +196,8 @@ class BearerAuthMiddleware:
 def build_app():
     if not AUTH_TOKEN:
         raise SystemExit("AUTH_TOKEN is not set. Copy .env.example to .env and set a long random token.")
-    # Expose both the SSE endpoint (/sse) and the streamable HTTP endpoint (/mcp).
-    sse_app = mcp.sse_app()
-    http_app = mcp.streamable_http_app()
-    from starlette.applications import Starlette
-    from starlette.routing import Mount
-
-    combined = Starlette(
-        routes=[
-            Mount("/", app=sse_app),
-        ]
-    )
-    return BearerAuthMiddleware(combined, AUTH_TOKEN), http_app
+    return BearerAuthMiddleware(mcp.sse_app(), AUTH_TOKEN)
 
 
 if __name__ == "__main__":
-    app, _ = build_app()
-    uvicorn.run(app, host=HOST, port=PORT, log_level="info")
+    uvicorn.run(build_app(), host=HOST, port=PORT, log_level="info")
